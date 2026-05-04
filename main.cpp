@@ -1,285 +1,197 @@
-#include <algorithm>   // std::min
-#include <functional>  // std::greater
+#include "matching_engine.hpp"
+
+#include <iomanip>
 #include <iostream>
-#include <list>
-#include <map>
-#include <unordered_map>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <vector>
 
-enum class Side { buy, sell };
+namespace {
 
-using OrderId = int;
+using ome::AddOrderResult;
+using ome::BookLevelSnapshot;
+using ome::MatchingEngine;
+using ome::OrderId;
+using ome::OrderRequest;
+using ome::Price;
+using ome::Quantity;
+using ome::Side;
+using ome::Trade;
 
-// NOTE: still using double for now because you chose it.
-// We'll migrate to integer ticks later.
-struct Order {
-    OrderId id;
-    Side side;
-    double price;
-    int qty;
-};
+std::string readLine(const std::string& prompt) {
+    std::cout << prompt;
+    std::string line;
+    std::getline(std::cin, line);
+    return line;
+}
 
-struct PriceLevel {
-    std::list<Order> fifo;   // FIFO queue at this price
-    int totalQuantity = 0;   // sum of remaining qty at this price
-};
+template <typename T>
+std::optional<T> parseNumber(const std::string& text) {
+    std::istringstream stream(text);
+    T value{};
+    stream >> value;
+    if (!stream) return std::nullopt;
 
-using Asks = std::map<double, PriceLevel>;                       // low -> high
-using Bids = std::map<double, PriceLevel, std::greater<double>>; // high -> low
+    stream >> std::ws;
+    if (!stream.eof()) return std::nullopt;
 
-using OrderIt = std::list<Order>::iterator;
+    return value;
+}
 
-// We track side + price + iterator for O(1) cancel/replace.
-struct OrderRef {
-    Side side;
-    double price;
-    OrderIt it; // points to the live order inside its price level FIFO
-};
+std::string formatPrice(Price price) {
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(2) << price;
+    return out.str();
+}
 
-// Forward declare (needed because replaceOrder calls matchIncoming).
-void matchIncoming(Asks& asks,
-                   Bids& bids,
-                   std::unordered_map<OrderId, OrderRef>& index,
-                   Order incoming);
+void printTrade(const Trade& trade) {
+    std::cout << "  #" << trade.id
+              << " buy=" << trade.buyOrderId
+              << " sell=" << trade.sellOrderId
+              << " qty=" << trade.quantity
+              << " price=" << formatPrice(trade.price)
+              << " seq=" << trade.sequence << '\n';
+}
 
-// Add an order to the book AND index it by id.
-// Returns false if duplicate id.
-bool addToBook(Asks& asks,
-               Bids& bids,
-               std::unordered_map<OrderId, OrderRef>& index,
-               const Order& o) {
-    if (o.qty <= 0) return false;
-
-    // Portfolio-grade: reject duplicate IDs.
-    if (index.find(o.id) != index.end()) return false;
-
-    if (o.side == Side::sell) {
-        PriceLevel& level = asks[o.price];
-        level.fifo.push_back(o);
-        level.totalQuantity += o.qty;
-
-        auto it = std::prev(level.fifo.end());
-        index.emplace(o.id, OrderRef{o.side, o.price, it});
-    } else {
-        PriceLevel& level = bids[o.price];
-        level.fifo.push_back(o);
-        level.totalQuantity += o.qty;
-
-        auto it = std::prev(level.fifo.end());
-        index.emplace(o.id, OrderRef{o.side, o.price, it});
+void printAddOrderResult(const AddOrderResult& result) {
+    if (!result.accepted) {
+        std::cout << "Rejected: " << result.error << "\n\n";
+        return;
     }
 
-    return true;
-}
+    std::cout << "Accepted order #" << *result.orderId << ".\n";
 
-// Cancel by id (O(1) remove using stored iterator).
-// Returns true if cancelled, false if id not found.
-bool cancelOrder(Asks& asks,
-                 Bids& bids,
-                 std::unordered_map<OrderId, OrderRef>& index,
-                 OrderId id) {
-    auto itRef = index.find(id);
-    if (itRef == index.end()) return false;
-
-    const Side side = itRef->second.side;
-    const double price = itRef->second.price;
-    OrderIt orderIt = itRef->second.it;
-
-    auto cancelFromLevel = [&](auto& book) -> bool {
-        auto itLevel = book.find(price);
-        if (itLevel == book.end()) return false;
-
-        PriceLevel& level = itLevel->second;
-
-        // Safety check: if iterator points to wrong order, something broke.
-        // (Should never happen if we reject duplicate IDs and update index correctly.)
-        if (orderIt == level.fifo.end() || orderIt->id != id) return false;
-
-        level.totalQuantity -= orderIt->qty;
-        level.fifo.erase(orderIt);
-
-        if (level.fifo.empty()) {
-            book.erase(itLevel);
-        }
-
-        index.erase(itRef);
-        return true;
-    };
-
-    if (side == Side::sell) return cancelFromLevel(asks);
-    return cancelFromLevel(bids);
-}
-
-// Replace: cancel old and treat new order as an incoming order (may execute immediately).
-bool replaceOrder(Asks& asks,
-                  Bids& bids,
-                  std::unordered_map<OrderId, OrderRef>& index,
-                  OrderId id,
-                  double newPrice,
-                  int newQty) {
-    auto itRef = index.find(id);
-    if (itRef == index.end()) return false;
-
-    const Side side = itRef->second.side;
-
-    if (!cancelOrder(asks, bids, index, id)) return false;
-
-    // Important: do NOT addToBook() first; matchIncoming will add remainder exactly once.
-    matchIncoming(asks, bids, index, Order{id, side, newPrice, newQty});
-    return true;
-}
-
-// Matching. Emits trades to stdout for now.
-void matchIncoming(Asks& asks,
-                   Bids& bids,
-                   std::unordered_map<OrderId, OrderRef>& index,
-                   Order incoming) {
-    if (incoming.qty <= 0) return;
-
-    if (incoming.side == Side::buy) {
-        while (incoming.qty > 0 && !asks.empty()) {
-            auto bestAskIt = asks.begin();
-            const double bestAskPrice = bestAskIt->first;
-
-            if (bestAskPrice > incoming.price) break;
-
-            PriceLevel& level = bestAskIt->second;
-
-            // Match against FIFO at this price
-            while (incoming.qty > 0 && !level.fifo.empty()) {
-                auto makerIt = level.fifo.begin();
-                Order& maker = *makerIt;
-
-                const int fill = std::min(incoming.qty, maker.qty);
-
-                maker.qty -= fill;
-                incoming.qty -= fill;
-                level.totalQuantity -= fill;
-
-                std::cout << "Trade: qty=" << fill << " @ " << bestAskPrice
-                          << " (buy " << incoming.id << " vs sell " << maker.id << ")\n";
-
-                if (maker.qty == 0) {
-                    // Maker fully filled -> remove from index + FIFO
-                    index.erase(maker.id);
-                    level.fifo.erase(makerIt);
-                } else {
-                    // Maker still resting at front; stop matching this level only if incoming is done.
-                    // Otherwise continue (incoming may still have qty).
-                }
-            }
-
-            if (level.fifo.empty()) {
-                asks.erase(bestAskIt);
-            }
-        }
-
-        if (incoming.qty > 0) {
-            // Remainder becomes resting
-            if (!addToBook(asks, bids, index, incoming)) {
-                // Duplicate ID or invalid qty; in a real engine you'd reject upstream.
-                // For portfolio: fail loudly in debug builds.
-                std::cerr << "ERROR: failed to add remainder for id=" << incoming.id << "\n";
-            }
+    if (!result.trades.empty()) {
+        std::cout << "Trades:\n";
+        for (const auto& trade : result.trades) {
+            printTrade(trade);
         }
     } else {
-        while (incoming.qty > 0 && !bids.empty()) {
-            auto bestBidIt = bids.begin();
-            const double bestBidPrice = bestBidIt->first;
+        std::cout << "No trades generated.\n";
+    }
 
-            if (bestBidPrice < incoming.price) break;
-
-            PriceLevel& level = bestBidIt->second;
-
-            while (incoming.qty > 0 && !level.fifo.empty()) {
-                auto makerIt = level.fifo.begin();
-                Order& maker = *makerIt;
-
-                const int fill = std::min(incoming.qty, maker.qty);
-
-                maker.qty -= fill;
-                incoming.qty -= fill;
-                level.totalQuantity -= fill;
-
-                std::cout << "Trade: qty=" << fill << " @ " << bestBidPrice
-                          << " (sell " << incoming.id << " vs buy " << maker.id << ")\n";
-
-                if (maker.qty == 0) {
-                    index.erase(maker.id);
-                    level.fifo.erase(makerIt);
-                }
-            }
-
-            if (level.fifo.empty()) {
-                bids.erase(bestBidIt);
-            }
-        }
-
-        if (incoming.qty > 0) {
-            if (!addToBook(asks, bids, index, incoming)) {
-                std::cerr << "ERROR: failed to add remainder for id=" << incoming.id << "\n";
-            }
-        }
+    if (result.resting) {
+        std::cout << "Remaining quantity resting in book: " << result.restingQuantity << "\n\n";
+    } else {
+        std::cout << "Order fully filled.\n\n";
     }
 }
 
-void printTop(const Asks& asks, const Bids& bids) {
-    if (!asks.empty()) {
-        auto it = asks.begin();
-        std::cout << "Best Ask: " << it->first
-                  << " (qty " << it->second.totalQuantity << ")";
-        if (!it->second.fifo.empty())
-            std::cout << " | head id=" << it->second.fifo.front().id
-                      << " head qty=" << it->second.fifo.front().qty;
-        std::cout << "\n";
-    } else {
-        std::cout << "Best Ask: N/A\n";
+void addOrderFlow(MatchingEngine& engine, Side side) {
+    OrderRequest request;
+    request.side = side;
+
+    const std::string idText = readLine("Order ID [auto]: ");
+    if (!idText.empty()) {
+        auto id = parseNumber<long long>(idText);
+        if (!id.has_value() || *id <= 0) {
+            std::cout << "Invalid order ID.\n\n";
+            return;
+        }
+        request.id = static_cast<OrderId>(*id);
     }
 
-    if (!bids.empty()) {
-        auto it = bids.begin();
-        std::cout << "Best Bid: " << it->first
-                  << " (qty " << it->second.totalQuantity << ")";
-        if (!it->second.fifo.empty())
-            std::cout << " | head id=" << it->second.fifo.front().id
-                      << " head qty=" << it->second.fifo.front().qty;
-        std::cout << "\n";
-    } else {
-        std::cout << "Best Bid: N/A\n";
+    const std::string typeText = readLine("Order type [limit]: ");
+    request.type = typeText.empty() ? "limit" : typeText;
+
+    const auto price = parseNumber<Price>(readLine("Limit price: "));
+    if (!price.has_value()) {
+        std::cout << "Invalid price.\n\n";
+        return;
+    }
+    request.price = *price;
+
+    const auto quantity = parseNumber<Quantity>(readLine("Quantity: "));
+    if (!quantity.has_value()) {
+        std::cout << "Invalid quantity.\n\n";
+        return;
+    }
+    request.quantity = *quantity;
+
+    printAddOrderResult(engine.addOrder(request));
+}
+
+void printLevels(const std::string& title, const std::vector<BookLevelSnapshot>& levels) {
+    std::cout << title << '\n';
+    if (levels.empty()) {
+        std::cout << "  (empty)\n";
+        return;
+    }
+
+    std::cout << "  " << std::left
+              << std::setw(12) << "Price"
+              << std::setw(12) << "Total Qty"
+              << "FIFO orders\n";
+
+    for (const auto& level : levels) {
+        std::cout << "  " << std::left
+                  << std::setw(12) << formatPrice(level.price)
+                  << std::setw(12) << level.totalQuantity;
+
+        for (const auto& order : level.orders) {
+            std::cout << "#" << order.id
+                      << "(qty=" << order.remainingQuantity
+                      << ",seq=" << order.sequence << ") ";
+        }
+        std::cout << '\n';
     }
 }
+
+void printOrderBook(const MatchingEngine& engine) {
+    std::cout << "\nOrder book\n";
+    printLevels("SELLS - lowest price first", engine.orderBook().askSnapshots());
+    printLevels("BUYS  - highest price first", engine.orderBook().bidSnapshots());
+    std::cout << '\n';
+}
+
+void printTrades(const MatchingEngine& engine) {
+    std::cout << "\nCompleted trades\n";
+    if (engine.trades().empty()) {
+        std::cout << "  (none)\n\n";
+        return;
+    }
+
+    for (const auto& trade : engine.trades()) {
+        printTrade(trade);
+    }
+    std::cout << '\n';
+}
+
+void printMenu() {
+    std::cout << "Order Matching Engine\n"
+              << "1. Add buy order\n"
+              << "2. Add sell order\n"
+              << "3. View order book\n"
+              << "4. View trades\n"
+              << "5. Exit\n";
+}
+
+} // namespace
 
 int main() {
-    Asks asks;
-    Bids bids;
-    std::unordered_map<OrderId, OrderRef> index;
+    MatchingEngine engine;
 
-    // Good habit: reserve for performance / stability in benchmarks.
-    index.reserve(1024);
+    while (true) {
+        printMenu();
+        const std::string choice = readLine("Choose an option: ");
+        std::cout << '\n';
 
-    // Seed book
-    addToBook(asks, bids, index, Order{1, Side::sell, 100.5, 5});
-    addToBook(asks, bids, index, Order{2, Side::sell, 100.5, 2});
-    addToBook(asks, bids, index, Order{3, Side::buy,  99.8,  4});
-    addToBook(asks, bids, index, Order{4, Side::buy,  99.9,  6});
-
-    std::cout << "=== Before replace/cancel ===\n";
-    printTop(asks, bids);
-
-    std::cout << "\n=== Replace BUY id=4 -> new price 101.0 qty 6 ===\n";
-    std::cout << (replaceOrder(asks, bids, index, 4, 101.0, 6) ? "REPLACED\n" : "REPLACE FAILED\n");
-    printTop(asks, bids);
-
-    std::cout << "\nCancel order id=2...\n";
-    std::cout << (cancelOrder(asks, bids, index, 2) ? "CANCELLED\n" : "NOT FOUND\n");
-    printTop(asks, bids);
-
-    std::cout << "\n=== Incoming BUY id=10 @101.0 qty=6 ===\n";
-    matchIncoming(asks, bids, index, Order{10, Side::buy, 101.0, 6});
-    printTop(asks, bids);
-
-    std::cout << "\nCancel order id=1...\n";
-    std::cout << (cancelOrder(asks, bids, index, 1) ? "CANCELLED\n" : "NOT FOUND\n");
-    printTop(asks, bids);
+        if (choice == "1") {
+            addOrderFlow(engine, Side::Buy);
+        } else if (choice == "2") {
+            addOrderFlow(engine, Side::Sell);
+        } else if (choice == "3") {
+            printOrderBook(engine);
+        } else if (choice == "4") {
+            printTrades(engine);
+        } else if (choice == "5") {
+            std::cout << "Goodbye.\n";
+            break;
+        } else {
+            std::cout << "Unknown option.\n\n";
+        }
+    }
 
     return 0;
 }
