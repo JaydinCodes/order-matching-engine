@@ -1,6 +1,11 @@
 # Order Matching Engine
 
-A small C++20 limit order matching engine with a simple command-line interface. The engine keeps buy orders sorted by highest price first, sell orders sorted by lowest price first, and preserves FIFO priority for orders at the same price level.
+A C++20 order matching engine project with two practical entry points:
+
+- A clean portfolio MVP with a simple command-line interface.
+- A deterministic benchmark/perf harness for throughput profiling.
+
+The MVP engine keeps buy orders sorted by highest price first, sell orders sorted by lowest price first, and preserves FIFO priority for orders at the same price level.
 
 ## Features
 
@@ -12,15 +17,17 @@ A small C++20 limit order matching engine with a simple command-line interface. 
 - Keep unmatched remaining quantity in the order book
 - Record completed trades with IDs, order IDs, execution price, quantity, and sequence number
 - View the live order book and completed trades from the CLI
+- Run deterministic benchmark workloads for profiling
 
 ## Requirements
 
 - A C++20 compiler such as `g++`
 - `make` for the provided build commands
+- `perf` only for the optional profiling workflow
 
-No third-party dependencies are required.
+No third-party libraries are required.
 
-## Build And Run
+## Build And Run The CLI
 
 ```sh
 make app
@@ -45,20 +52,16 @@ g++ -std=c++20 -O2 -Wall -Wextra -pedantic -Isrc main.cpp -o order_matching_engi
 make test
 ```
 
-Without `make`:
+This runs:
+
+- `tests/test_engine.cpp`: MVP matching, validation, FIFO, sorting, generated IDs, and trade recording.
+- `tests/engine_deterministic_tests.cpp`: deterministic benchmark-engine scenarios.
+
+Without `make`, run the MVP tests directly:
 
 ```sh
 g++ -std=c++20 -O2 -Wall -Wextra -pedantic -Isrc tests/test_engine.cpp -o engine_tests
 ./engine_tests
-```
-
-The test executable covers matching behavior, partial fills, FIFO priority, book sorting, validation, generated IDs, and trade recording.
-
-## Run Benchmark
-
-```sh
-make bench
-./build/bench_run
 ```
 
 ## Example CLI Usage
@@ -98,7 +101,7 @@ Order fully filled.
 
 ## Matching Rules
 
-- Only limit orders are supported.
+- Only limit orders are supported in the MVP CLI engine.
 - A buy order matches when its price is greater than or equal to the best sell price.
 - A sell order matches when its price is less than or equal to the best buy price.
 - Buy price priority is highest price first.
@@ -119,28 +122,107 @@ Orders are rejected when:
 - The provided order ID is zero
 - The provided order ID has already been used
 
+## Benchmark Harness
+
+Build and run the pool-based benchmark:
+
+```sh
+make bench
+./bench_run --mode maintenance --ops 5000000 --seed 12345
+./bench_run --mode match --ops 5000000 --seed 12345 --cross 90
+```
+
+`bench_run` supports two workload modes:
+
+- `--mode maintenance`: mostly resting-book maintenance with configurable add/cancel/replace mix.
+- `--mode match`: same operation mix, but add/replace prices are biased to cross the spread more often.
+
+Key flags:
+
+- `--ops <N>`: total operations, default `5000000`.
+- `--seed <N>`: deterministic RNG seed, default `12345`.
+- `--cross <0-100>`: crossing bias percentage in `match` mode, default `80`.
+- `--add <0-100>`: add percentage, default `60`.
+- `--cancel <0-100>`: cancel percentage, default `25`.
+- `--replace <0-100>`: replace percentage, default `15`.
+
+`--add + --cancel + --replace` must equal `100`.
+
+## Profiling
+
+The optional perf workflow builds an `exchange` binary and records with a Codespaces-friendly software event:
+
+```sh
+make exchange
+make perf-check
+make perf-quick
+make perf
+```
+
+Overrides:
+
+```sh
+make perf PERF_MODE=maintenance PERF_OPS=1000000 PERF_SEED=42
+make perf-quick PERF_MODE=match PERF_SEED=7
+```
+
+Generated artifacts:
+
+- `perf.data`
+- `perf_report.txt`
+- `perf.script`
+
 ## Project Structure
 
 ```text
 .
-|-- main.cpp                 # CLI entry point
+|-- main.cpp                         # CLI entry point
 |-- src/
-|   |-- domain.hpp           # Domain models and parsing helpers
-|   |-- order_book.hpp       # Order book state and snapshots
-|   |-- matching_engine.hpp  # Matching, validation, ID generation, trades
-|   `-- engine.hpp           # Compatibility include
+|   |-- domain.hpp                   # MVP domain models and parsing helpers
+|   |-- order_book.hpp               # MVP order book state and snapshots
+|   |-- matching_engine.hpp          # MVP matching, validation, IDs, trades
+|   |-- engine.hpp                   # Compatibility include for MVP engine
+|   |-- engine_pool.hpp              # Pool/intrusive benchmark engine
+|   `-- engine_array.hpp             # Array-based benchmark reference engine
 |-- tests/
-|   `-- test_engine.cpp      # Lightweight test executable
+|   |-- test_engine.cpp              # MVP correctness tests
+|   `-- engine_deterministic_tests.cpp
 |-- bench/
-|   `-- bench.cpp            # Simple synthetic benchmark
+|   `-- bench.cpp                    # Benchmark driver
+|-- scripts/
+|   `-- perf_workflow.sh             # perf helper workflow
+|-- .github/workflows/ci.yml
 |-- Makefile
 `-- README.md
 ```
 
+## Architecture Notes
+
+The MVP engine (`ome::MatchingEngine`) favors clarity and demo-readiness:
+
+- Domain models are isolated in `src/domain.hpp`.
+- Book state is isolated in `src/order_book.hpp`.
+- Matching and validation live in `src/matching_engine.hpp`.
+- The CLI in `main.cpp` uses the same engine API as the tests.
+
+The benchmark engine (`OrderBookPool`) is optimized around predictable memory access and low allocator overhead:
+
+- Fixed tick range (`900..1100`) mapped into contiguous bid/ask level arrays.
+- Intrusive FIFO nodes per price level.
+- Freelist-backed `NodePool`.
+- Dense vector order-ID index for cancel/replace lookup.
+
+## Known Constraints
+
+- MVP CLI uses `double` prices for readability; a production system should use integer ticks.
+- Benchmark engine uses bounded integer ticks from `900` to `1100`.
+- Engines are single-threaded.
+- Benchmark harness assumes dense sequential order IDs.
+
 ## Future Improvements
 
-- Use integer ticks instead of floating-point prices
-- Add cancel and amend order flows
+- Use integer ticks in the MVP engine
+- Add cancel and amend flows to the CLI
 - Add market orders if needed
 - Persist sample sessions or export trades to CSV
-- Add continuous integration for build and test commands
+- Keep CI coverage for both CLI correctness and benchmark determinism
