@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Interactive C++20 order matching engine sandbox. Explore limit orders, price-time priority, and execution history.">
+  <meta name="theme-color" content="#0c1118">
+  <title>Match / Order matching engine</title>
+  <link rel="stylesheet" href="./styles.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="./" aria-label="Match home"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 28 28" fill="none"><path d="M3 20V8l7 6 4-5 4 5 7-6v12" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span><strong>MATCH<span class="brand-dot">.</span></strong><span class="brand-divider"></span><span class="brand-label">ENGINE LAB</span></a>
+    <div class="top-right"><span class="engine-state" id="engine-state"><i></i><span>Initialising engine</span></span><a class="source-link" href="https://github.com/JaydinCodes/order-matching-engine" target="_blank" rel="noopener noreferrer">Source <span aria-hidden="true">↗</span></a></div>
+  </header>
+  <main class="shell">
+    <div class="heading">
+      <div><div class="eyebrow">EXECUTION WORKSPACE <span class="small-dot"></span> SANDBOX</div><h1>Order matching engine</h1><p>Explore how limit orders cross, rest and execute in a price-time priority book.</p></div>
+      <div class="actions"><button class="secondary" id="load-demo" disabled>Load sample</button><button class="secondary" id="reset" disabled>Reset session</button></div>
+    </div>
+    <section class="market-strip" aria-label="Market summary">
+      <div class="market-tile instrument"><span class="symbol-icon" aria-hidden="true">M</span><div><strong>DEMO / USD</strong><span>Simulated instrument</span></div></div>
+      <div class="market-tile"><span>Last execution</span><strong id="last-price">—</strong></div>
+      <div class="market-tile"><span>Best bid</span><strong class="buy-text" id="best-bid">—</strong></div>
+      <div class="market-tile"><span>Best ask</span><strong class="sell-text" id="best-ask">—</strong></div>
+      <div class="market-tile"><span>Spread</span><strong id="spread">—</strong></div>
+      <div class="market-tile"><span>Matched volume</span><strong id="volume">0</strong></div>
+    </section>
+    <div class="workspace">
+      <section class="panel order-panel" aria-labelledby="order-title">
+        <div class="panel-heading"><div><span class="eyebrow">01 / EXECUTE</span><h2 id="order-title">New order</h2></div><span class="tag">LIMIT</span></div>
+        <form id="order-form">
+          <fieldset id="form-fields" disabled>
+            <legend class="sr-only">Limit order details</legend>
+            <div class="side-picker" aria-label="Order side"><button type="button" data-side="0" aria-pressed="true" class="side-buy">Buy</button><button type="button" data-side="1" aria-pressed="false" class="side-sell">Sell</button></div>
+            <label for="price">Limit price <span>USD</span></label><div class="input-wrap"><input id="price" name="price" type="number" min="0.01" max="1000000" step="0.01" value="100.25" required inputmode="decimal"><span>USD</span></div>
+            <label for="quantity">Quantity <span>Units</span></label><div class="input-wrap"><input id="quantity" name="quantity" type="number" min="1" max="1000000" step="1" value="5" required inputmode="numeric"><span>QTY</span></div>
+            <label for="order-id">Order ID <span>Optional</span></label><div class="input-wrap"><input id="order-id" name="order-id" type="number" min="1" max="1000000000" step="1" placeholder="Auto-generated" inputmode="numeric"><span>#</span></div>
+            <div class="estimate"><span>Limit notional</span><strong id="notional">$501.25</strong></div>
+            <button type="submit" id="submit" class="primary buy-button">Place buy order <span aria-hidden="true">↗</span></button>
+          </fieldset>
+        </form>
+        <div class="feedback" id="feedback" role="status" aria-live="polite">Waiting for the C++ engine to load.</div>
+        <div class="rule-note"><span class="rule-icon" aria-hidden="true">i</span><p>Crossing orders execute at the resting order's price. Unfilled quantity stays in the book.</p></div>
+      </section>
+      <section class="panel book-panel" aria-labelledby="book-title">
+        <div class="panel-heading"><div><span class="eyebrow">02 / LIQUIDITY</span><h2 id="book-title">Order book</h2></div><span class="tag" id="resting-count">0 resting</span></div>
+        <div class="book-meta"><span><i class="buy-key"></i> Buy liquidity</span><span><i class="sell-key"></i> Sell liquidity</span><span>FIFO within each level</span></div>
+        <div class="depth-display" role="img" aria-label="Relative total bid and ask quantities" id="depth-display"><div id="bid-bar"></div><div id="ask-bar"></div></div>
+        <div class="depth-label"><span class="buy-text" id="bid-total">0 bid units</span><span class="sell-text" id="ask-total">0 ask units</span></div>
+        <div class="books">
+          <div class="book-side"><div class="book-side-title"><strong class="buy-text">BIDS</strong><span>Highest first</span></div><table class="levels"><thead><tr><th>Price (USD)</th><th>Qty</th><th>Orders</th></tr></thead><tbody id="bids"><tr><td colspan="3" class="empty">No buy orders</td></tr></tbody></table></div>
+          <div class="book-side"><div class="book-side-title"><strong class="sell-text">ASKS</strong><span>Lowest first</span></div><table class="levels"><thead><tr><th>Price (USD)</th><th>Qty</th><th>Orders</th></tr></thead><tbody id="asks"><tr><td colspan="3" class="empty">No sell orders</td></tr></tbody></table></div>
+        </div>
+        <div class="book-footer">Select an order count to inspect its FIFO queue.</div>
+      </section>
+      <section class="panel trades-panel" aria-labelledby="trades-title">
+        <div class="panel-heading"><div><span class="eyebrow">03 / FILLS</span><h2 id="trades-title">Trade history</h2></div><div class="trade-actions"><span class="tag" id="trade-count">0 trades</span><button class="secondary compact" id="export" disabled>Export CSV</button></div></div>
+        <div class="table-scroll"><table class="trades"><thead><tr><th>Trade ID</th><th>Execution price</th><th>Quantity</th><th>Buy ID</th><th>Sell ID</th><th>Sequence</th></tr></thead><tbody id="trades"><tr><td colspan="6" class="empty">No trades yet. Submit a crossing order to generate a fill.</td></tr></tbody></table></div>
+      </section>
+      <section class="panel info-panel" aria-labelledby="session-title"><div class="panel-heading"><div><span class="eyebrow">04 / RUNTIME</span><h2 id="session-title">Engine session</h2></div><span class="tag">LOCAL</span></div><dl class="session-stats"><div><dt>Accepted orders</dt><dd id="accepted">0 / 1,000</dd></div><div><dt>Matching priority</dt><dd>Price → FIFO</dd></div><div><dt>Execution price</dt><dd>Resting order</dd></div><div><dt>Runtime</dt><dd>C++20 / WASM</dd></div></dl><p class="session-note">Each tab runs its own in-memory engine. Refreshing resets the session. No exchange connection, real orders or funds.</p></section>
+    </div>
+    <footer><span>ORDER MATCHING ENGINE &nbsp; / &nbsp; PORTFOLIO SANDBOX</span><span>Designed for deterministic execution · Not a live exchange</span></footer>
+  </main>
+</body>
+</html>
